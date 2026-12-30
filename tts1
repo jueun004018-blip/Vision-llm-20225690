@@ -1,0 +1,37 @@
+import subprocess
+
+
+PIPER_PYTHON = ".piper_venv/bin/python"
+PIPER_MODEL = "src/models/Piper/ko_KR-kss-medium.onnx"
+OUTPUT_FILE = "src/audio/response.wav"
+
+
+
+text = input("입력하시오: ")
+# 원하는 말이 있으면 입력을 하도록 하고 그게 아니고 특정 조건에서는 정해져있는 말들을 진행하도록
+
+subprocess.run(
+    [
+        PIPER_PYTHON,
+        "-m",
+        "piper",
+
+        "-m",
+        PIPER_MODEL,
+
+        "-f",
+        OUTPUT_FILE,
+
+        "--",
+        text,
+    ],
+    check=True,
+)
+
+subprocess.run(
+    [
+        "aplay",
+        OUTPUT_FILE,
+    ],
+    check=True,
+)
