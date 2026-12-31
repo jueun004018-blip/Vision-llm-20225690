@@ -1,0 +1,59 @@
+import subprocess
+
+PIPER_PYTHON = ".piper_venv/bin/python"
+PIPER_MODEL = "src/models/Piper/ko_KR-kss-medium.onnx"
+OUTPUT_FILE = "src/audio/response.wav"
+
+
+def speak(text: str):
+    """텍스트를 받아 Piper로 음성 합성 후 재생"""
+    if not text.strip():
+        return
+
+    try:
+        # 1. Piper TTS 음성 합성
+        subprocess.run(
+            [
+                PIPER_PYTHON,
+                "-m", "piper",
+                "--model", PIPER_MODEL,
+                "--output_file", OUTPUT_FILE,
+            ],
+            input=text,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+
+        # 2. 생성된 wav 파일 스피커 재생
+        subprocess.run(
+            ["aplay", OUTPUT_FILE],
+            check=True,
+        )
+
+    except subprocess.CalledProcessError as e:
+        print(f"[오류] 음성 합성 또는 재생 중 문제가 발생했습니다: {e}")
+    except FileNotFoundError as e:
+        print(f"[오류] 실행 파일이나 모델 경로를 찾을 수 없습니다: {e}")
+
+
+def technician_input_loop():
+    print("방사선사 지시 모드 (종료하려면 'q' 입력)")
+    while True:
+        try:
+            text = input("지시 입력: ").strip()
+            if not text:
+                continue
+            if text.lower() == "q":
+                print("종료합니다.")
+                break
+
+            speak(text)
+
+        except KeyboardInterrupt:
+            print("\n강제 종료합니다.")
+            break
+
+
+if __name__ == "__main__":
+    technician_input_loop()
