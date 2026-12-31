@@ -1,0 +1,140 @@
+import cv2
+import math
+import time
+import requests
+import threading
+from ultralytics import YOLO
+import mediapipe as mp
+
+# ==========================================
+# 1. 서버 통신 함수 (Gemma + TTS 서버로 전송)
+# ==========================================
+SERVER_URL = "http://127.0.0.1:8000/api/trigger_event"
+
+def send_event_async(event_type: str, angle: float = 0.0):
+    """서버에 요청을 보내는 함수 (카메라가 멈추지 않게 스레드 사용)"""
+    def _send():
+        try:
+            # 타임아웃을 1초로 짧게 주어 카메라 프로세스에 영향을 최소화
+            requests.post(SERVER_URL, json={"event_type": event_type, "angle": round(angle, 1)}, timeout=1.0)
+        except requests.exceptions.RequestException as e:
+            print(f"⚠️ 뇌(LLM 서버)와 통신 실패: {e}")
+            
+    threading.Thread(target=_send, daemon=True).start()
+
+# ==========================================
+# 2. 자세 분석 로직 (MediaPipe)
+# ==========================================
+LEFT_SHOULDER, RIGHT_SHOULDER = 11, 12
+LEFT_HIP, RIGHT_HIP = 23, 24
+TILT_THRESHOLD = 10  # 시연용 임계 각도
+
+def calc_torso_tilt(points):
+    sx = (points[LEFT_SHOULDER][0] + points[RIGHT_SHOULDER][0]) / 2
+    sy = (points[LEFT_SHOULDER][1] + points[RIGHT_SHOULDER][1]) / 2
+    hx = (points[LEFT_HIP][0] + points[RIGHT_HIP][0]) / 2
+    hy = (points[LEFT_HIP][1] + points[RIGHT_HIP][1]) / 2
+    angle = math.degrees(math.atan2(sx - hx, -(sy - hy)))  
+    return angle
+
+# ==========================================
+# 3. 모델 초기화
+# ==========================================
+model = YOLO("src/models/YOLO/yolo11n.pt")
+model.to("cuda")
+
+mp_pose = mp.solutions.pose
+pose_estimator = mp_pose.Pose(min_detection_confidence=0.5, min_tracking_confidence=0.5)
+mp_drawing = mp.solutions.drawing_utils
+
+# ==========================================
+# 4. 카메라 파이프라인 및 상태 변수
+# ==========================================
+pipeline = (
+    "nvarguscamerasrc sensor-id=0 ! "
+    "video/x-raw(memory:NVMM), width=1280, height=720, framerate=30/1 ! "
+    "nvvidconv ! video/x-raw, format=BGRx ! videoconvert ! video/x-raw, format=BGR ! "
+    "queue leaky=downstream max-size-buffers=1 ! appsink drop=true max-buffers=1 sync=false"
+)
+cap = cv2.VideoCapture(pipeline, cv2.CAP_GSTREAMER)
+
+current_state = "YOLO_SEARCH"
+STATIONARY_TIME_REQUIRED = 3.0
+MOVEMENT_TOLERANCE = 30
+last_box_center = None
+stationary_start_time = 0
+
+LAST_SPOKEN_STATE = ""
+LAST_SPOKEN_TIME = 0
+SPEAK_COOLDOWN = 6  # 같은 자세 경고는 6초 딜레이
+
+print("👀 카메라 비전 시스템을 시작합니다.")
+
+while True:
+    ret, frame = cap.read()
+    if not ret: break
+    h, w = frame.shape[:2]
+
+    # --- 상태 1. YOLO 객체 탐지 ---
+    if current_state == "YOLO_SEARCH":
+        results = model.predict(source=frame, conf=0.5, classes=[0], verbose=False)
+        if len(results[0].boxes) > 0:
+            send_event_async("detected") # 서버로 환자 인식 신호 보냄
+            current_state = "WAIT_STATIONARY"
+            
+            x1, y1, x2, y2 = results[0].boxes[0].xyxy[0].cpu().numpy()
+            last_box_center = ((x1 + x2)/2, (y1 + y2)/2)
+            stationary_start_time = time.time()
+        frame = results[0].plot()
+
+    # --- 상태 2. 움직임 정지 대기 ---
+    elif current_state == "WAIT_STATIONARY":
+        results = model.predict(source=frame, conf=0.5, classes=[0], verbose=False)
+        frame = results[0].plot()
+        
+        if len(results[0].boxes) > 0:
+            x1, y1, x2, y2 = results[0].boxes[0].xyxy[0].cpu().numpy()
+            cx, cy = (x1 + x2)/2, (y1 + y2)/2
+            dist = math.hypot(cx - last_box_center[0], cy - last_box_center[1])
+            
+            if dist > MOVEMENT_TOLERANCE:
+                stationary_start_time = time.time()
+                last_box_center = (cx, cy)
+            else:
+                elapsed = time.time() - stationary_start_time
+                if elapsed >= STATIONARY_TIME_REQUIRED:
+                    send_event_async("pose_ready") # 서버로 자세 측정 시작 신호 보냄
+                    current_state = "POSE_CHECK"
+        else:
+            current_state = "YOLO_SEARCH"
+
+    # --- 상태 3. MediaPipe 자세 분석 ---
+    elif current_state == "POSE_CHECK":
+        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        result = pose_estimator.process(rgb_frame)
+
+        if result.pose_landmarks:
+            mp_drawing.draw_landmarks(frame, result.pose_landmarks, mp_pose.POSE_CONNECTIONS)
+            points = [(int(p.x * w), int(p.y * h)) for p in result.pose_landmarks.landmark]
+
+            if len(points) > max(LEFT_HIP, RIGHT_HIP):
+                angle = calc_torso_tilt(points)
+                
+                # 상태 판별
+                pose_state = "ok"
+                if angle > TILT_THRESHOLD: pose_state = "forward"
+                elif angle < -TILT_THRESHOLD: pose_state = "backward"
+
+                # 쿨다운 체크 후 서버로 신호 전송
+                now = time.time()
+                if pose_state != "ok" and (pose_state != LAST_SPOKEN_STATE or now - LAST_SPOKEN_TIME > SPEAK_COOLDOWN):
+                    send_event_async(pose_state, angle)
+                    LAST_SPOKEN_STATE = pose_state
+                    LAST_SPOKEN_TIME = now
+
+    cv2.imshow("Vision System", frame)
+    if cv2.waitKey(1) & 0xFF == ord("q"):
+        break
+
+cap.release()
+cv2.destroyAllWindows()
