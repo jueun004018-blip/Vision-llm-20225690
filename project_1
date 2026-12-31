@@ -1,0 +1,90 @@
+import subprocess
+import torch
+from fastapi import FastAPI, BackgroundTasks
+from pydantic import BaseModel
+import uvicorn
+from transformers import AutoTokenizer, AutoModelForCausalLM
+
+# ==========================================
+# 1. Piper TTS 설정
+# ==========================================
+PIPER_PYTHON = ".piper_venv/bin/python"
+PIPER_MODEL = "src/models/Piper/ko_KR-kss-medium.onnx"
+OUTPUT_FILE = "src/audio/response.wav"
+
+def speak(text: str):
+    """텍스트를 받아 Piper로 음성 합성 후 재생"""
+    if not text.strip():
+        return
+    print(f"🔊 [TTS 출력 중]: {text}")
+    try:
+        subprocess.run([PIPER_PYTHON, "-m", "piper", "--model", PIPER_MODEL, "--output_file", OUTPUT_FILE],
+                       input=text, text=True, check=True)
+        subprocess.run(["aplay", OUTPUT_FILE], check=True)
+    except Exception as e:
+        print(f"TTS Error: {e}")
+
+# ==========================================
+# 2. Gemma 모델 설정 (HuggingFace)
+# ==========================================
+print("🧠 Gemma 모델을 불러오는 중입니다... (시간이 조금 걸릴 수 있습니다)")
+# 허깅페이스 토큰 접속이나 로컬 경로가 필요할 수 있습니다. 경로는 본인 환경에 맞춰주세요.
+GEMMA_MODEL_ID = "google/gemma-2-2b-it"  
+
+tokenizer = AutoTokenizer.from_pretrained(GEMMA_MODEL_ID)
+model = AutoModelForCausalLM.from_pretrained(
+    GEMMA_MODEL_ID, 
+    device_map="auto", 
+    torch_dtype=torch.float16
+)
+print("✅ Gemma 모델 로드 완료!")
+
+def generate_gemma_text(prompt_context: str) -> str:
+    """Gemma를 이용해 상황에 맞는 방사선사 멘트 생성"""
+    system_prompt = "당신은 친절하고 전문적인 방사선사입니다. 환자에게 한 문장으로만 간결하고 다정하게 안내하세요."
+    full_prompt = f"{system_prompt}\n상황: {prompt_context}\n방사선사 멘트:"
+    
+    inputs = tokenizer(full_prompt, return_tensors="pt").to("cuda")
+    # max_new_tokens를 짧게 주어 빠른 답변 유도
+    outputs = model.generate(**inputs, max_new_tokens=40, temperature=0.7)
+    answer = tokenizer.decode(outputs[0][inputs.input_ids.shape[-1]:], skip_special_tokens=True).strip()
+    return answer
+
+# ==========================================
+# 3. FastAPI 서버 설정
+# ==========================================
+app = FastAPI()
+
+class EventData(BaseModel):
+    event_type: str  # "detected", "pose_ready", "forward", "backward"
+    angle: float = 0.0
+
+def process_and_speak(data: EventData):
+    """Gemma로 문장 생성 후 TTS 재생 (백그라운드 실행용)"""
+    if data.event_type == "detected":
+        prompt = "환자가 엑스레이 촬영실에 들어와서 인식되었습니다. 제자리에 멈춰서 대기해달라고 안내해주세요."
+    elif data.event_type == "pose_ready":
+        prompt = "환자가 제자리에 잘 멈췄습니다. 이제 자세 측정을 시작하겠다고 안내해주세요."
+    elif data.event_type == "forward":
+        prompt = f"환자의 상체가 너무 앞으로 쏠려있습니다 (기울기 {data.angle}도). 상체를 뒤로 조금만 세워달라고 안내해주세요."
+    elif data.event_type == "backward":
+        prompt = f"환자의 상체가 너무 뒤로 젖혀져있습니다 (기울기 {data.angle}도). 몸을 앞으로 조금만 이동해달라고 안내해주세요."
+    else:
+        return
+
+    # Gemma 모델로 텍스트 생성
+    generated_text = generate_gemma_text(prompt)
+    
+    # 생성된 텍스트 음성 출력
+    speak(generated_text)
+
+@app.post("/api/trigger_event")
+def trigger_event(data: EventData, background_tasks: BackgroundTasks):
+    """카메라쪽 파이썬에서 HTTP 요청을 받을 엔드포인트"""
+    # BackgroundTasks를 쓰면 카메라 파이썬이 기다리지 않고 바로 응답(200 OK)을 받음
+    background_tasks.add_task(process_and_speak, data)
+    return {"status": "received", "event": data.event_type}
+
+if __name__ == "__main__":
+    # 서버 실행 (포트 8000번)
+    uvicorn.run(app, host="0.0.0.0", port=8000)
